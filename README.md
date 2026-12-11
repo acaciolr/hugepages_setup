@@ -14,7 +14,7 @@
 
 **Automação de HugePages para Oracle Database em Linux e Oracle Exadata**
 
-[![Version](https://img.shields.io/badge/version-1.1.0-blueviolet)](#changelog)
+[![Version](https://img.shields.io/badge/version-1.1.1-blueviolet)](#changelog)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platform](https://img.shields.io/badge/Linux-OL%20%7C%20RHEL%20%7C%20Rocky%20%7C%20Alma-blue)](#compatibilidade)
 [![Oracle](https://img.shields.io/badge/Oracle%20Database-11g%20%E2%86%92%2023ai-orange)](#compatibilidade)
@@ -25,6 +25,64 @@
 > Script Bash para **calcular, configurar e validar HugePages (HugeTLB)** em servidores Linux destinados a Oracle Database. Inclui backup dos arquivos de configuração, tentativa de backup do SPFILE, ajustes persistentes de kernel, configuração de `memlock`, tratamento de Transparent Huge Pages (THP) e detecção de ambientes Oracle Exadata.
 >
 > **Atenção:** execute primeiro em ambiente de homologação. A configuração de memória do kernel afeta o sistema operacional inteiro e deve ser dimensionada de acordo com a carga e a arquitetura do servidor.
+
+---
+
+## Auditoria v1.1.1 — estado da entrega
+
+**Candidata para homologação. Não certificada para produção, Linux nativo ou Exadata real.**
+Fonte revisada: commit upstream `057e89f821c49e8cf9fca1bdc27ea2b5a34c0ac5`, branch local `fix/v1.1.1-audit`.
+Consulte [AUDIT_REPORT.md](AUDIT_REPORT.md), [resultados estruturados](tests/results/functional.json) e [saídas estáticas](tests/results/static.json).
+Os testes disponíveis foram executados em Bash do Git for Windows, com caminhos administrativos redirecionados para fixtures e comandos de kernel/Oracle simulados. Não são testes de kernel Linux.
+
+### Uso não interativo e dry-run
+
+```bash
+# Não cria diretórios/backups e não chama SQL*Plus/RMAN/sysctl/systemctl:
+./hugepages_setup.sh --dry-run --method 2 --percent 60 --non-interactive
+./hugepages_setup.sh --dry-run --method 3 --sga-gb 9 --non-interactive
+
+# Aplicação REAL: somente em Linux de laboratório autorizado e depois da revisão.
+./hugepages_setup.sh --method 3 --sga-gb 9 --yes --non-interactive
+```
+
+`--percent` aceita inteiros 1..100; a margem de 0,5% ainda pode fazer o resultado exceder a RAM e ser rejeitado. `--sga-gb` aceita GB inteiros positivos. EOF/timeout de entrada retorna erro; `--yes` não autoriza reboot. O modo interativo aguarda no máximo 60 segundos por pergunta.
+
+### Escrita, falhas e recuperação
+
+- O script sobrescreve **todo** `/etc/sysctl.d/99-hugepages.conf` após backup; o nome é reservado para este script. Ele não escreve em `/etc/sysctl.conf` e não executa `sysctl --system`.
+- `limits.conf`: remove somente os limites gerenciados de oracle/grid e seu bloco identificado; preserva outros usuários e demais limites. Backups ficam em diretório privado, sem `.bak` em `/etc`.
+- `rc.local`: mantém comandos alheios; insere bloco identificado antes de `exit 0`. Unidade `rc-local.service` existente é preservada. O script não inicia `rc.local` inteiro.
+- As trocas de arquivos usam temporários no mesmo diretório e rename. As falhas são verificadas individualmente; `set -u`/`pipefail` estão ativos, `set -e` não é usado porque Oracle e ferramentas opcionais precisam de tratamento explícito.
+- Backup privado: `/root/hugepages_backup_XXXXXXXX/`, com `MANIFEST`, `original.N`, `runtime.sysctl`, `runtime.thp`, `SPFILE_LOCATIONS` quando aplicável e `STATUS`.
+- `PREPARED`: transação ainda não confirmada; `COMMITTED`: terminou; `ROLLED_BACK`: reversão por trap concluída; `RECOVERY_REQUIRED`: alguma reversão falhou.
+- INT/TERM/erro durante aplicação acionam rollback de arquivos e tentativa de restauração do runtime capturado. Memória em uso, falha de disco, SIGKILL, kernel panic e falta de energia **não** têm garantia de reversão automática. Não existe transação atômica entre vários arquivos e o kernel.
+- Existe lock `/run/hugepages_setup.lock`. Se restar após falha, confira processos e journals antes de removê-lo; não executar duas instâncias simultaneamente.
+
+Em recuperação manual, use o `MANIFEST` para mapear `original.N` ao destino. Restaure apenas os arquivos existentes antes da execução; para os marcados `no`, revise e remova somente o arquivo criado pela transação. Revise `runtime.sysctl` antes de reaplicar com `sysctl -p`; restauração de reservas em uso pode exigir parada planejada de instâncias/reboot. Revise política THP, estado do serviço e contextos SELinux. Não fazer rollback às cegas em servidor ocupado.
+
+### Oracle e SPFILE
+
+O owner é obtido de `ps -eo user=,args=` sem grep PCRE. SID explícito é validado. O diretório SPFILE/PFILE é privado em `/var/tmp/hugepages_spfile.XXXXXX`, acessível ao owner Oracle; não em `/root`. O ambiente ORACLE_SID/ORACLE_HOME é exportado explicitamente para o shell iniciado por `su`; o home pode vir de `/etc/oratab`. SQL*Plus usa `WHENEVER SQLERROR/OSERROR`; a existência do PFILE é conferida. SQL/RMAN não têm seus outputs despejados no terminal. Confira e transfira os backups para a política corporativa de retenção: `/var/tmp` não é armazenamento definitivo de backup.
+
+A ausência de Oracle não impede os métodos 2/3. A falha de backup Oracle gera aviso e **não garante contingência**; decida administrativamente se isso permite continuar. Nenhuma configuração Oracle é alterada pelo script. O AMM não é diagnosticado por tamanho/uso de `/dev/shm`; arquivos `ora_*` geram somente indício e a consulta dos parâmetros de cada instância continua obrigatória.
+
+### Dependências e particularidades
+
+`ipcs` é obrigatório somente no método 1. `sysctl` é obrigatório na aplicação real. `getent` usa fallback `/etc/group`; `dmidecode` é opcional e tem stderr suprimido. Sem systemd/systemctl, a persistência exige validação no init local; não se anuncia serviço ativo.
+
+Em Exadata, THP é preservado como encontrado, inclusive `never`: não é reativado nem convertido automaticamente para `madvise`. A política recomendada depende de System Software/kernel. Os RUs 19.27/23.8 exigem Large Pages para a SGA em Exadata; o requisito não deve ser confundido com exigir universalmente o valor literal `ONLY`. Confira `ONLY`/`AUTO_ONLY` e a documentação da versão instalada.
+
+## Changelog v1.1.1 — 2026-12-11
+
+- R1/R2: ambiente Oracle explícito, detecção por owner/SID sem PCRE, destino de backup acessível e privado.
+- R3/R4/T3/T9/T10/T16/T18/T19: dry-run sem escrita, backups verificados, idempotência, escrita por rename, journal e rollback; falhas não viram sucesso.
+- R5/R6/T6/T7/T8: cálculo por segmento, teto inteiro da margem e validação antes de aritmética.
+- R7/R8/R12: heurística AMM corrigida, utilitários opcionais e limites das recomendações Exadata documentados.
+- R9/R11: parâmetros para automação, leitura limitada e reboot apenas interativo por systemctl.
+- R10: preservação de rc.local/unidade existente, bloco antes de exit 0 e restorecon quando disponível.
+- Breaking changes: entradas inválidas/EOF falham; falha runtime retorna 3 com tentativa de rollback; `--yes` não reinicia; diretórios de backup mudaram; GB manual continua inteiro; paths existentes inseguros são rejeitados.
+- Garantias não fornecidas: homologação de kernel/Bash 4.2/SELinux/cgroup/Exadata/Oracle real e recuperação automática após SIGKILL ou energia interrompida.
 
 ---
 
@@ -202,11 +260,13 @@ Utiliza a saída de `ipcs -m` para somar os segmentos de memória compartilhada 
 
 ```bash
 # Exemplo ilustrativo
-TOTAL_SEG_BYTES=9663676416
 HPG_SZ_KB=2048
-NUM_SEG=4608
-
-PAGES_RAW=$(( (TOTAL_SEG_BYTES / (HPG_SZ_KB * 1024)) + NUM_SEG ))
+PAGES_RAW=1
+# Para cada segmento significativo em ipcs -m:
+SEG_BYTES=9663676416
+MIN_PG=$((SEG_BYTES / (HPG_SZ_KB * 1024)))
+PAGES_RAW=$((PAGES_RAW + MIN_PG + 1))
+# A soma e feita por segmento; depois aplica-se ceil(PAGES_RAW * 1.005).
 ```
 
 **Vantagem:** utiliza os segmentos existentes no servidor como base para o dimensionamento.
@@ -249,7 +309,7 @@ PAGES_RAW=$(( SGA_GB * 1024 * 1024 / HPG_SZ_KB ))
 
 ### Margem de segurança
 
-A versão 1.1.0 aplica uma margem adicional de **0,5%** ao resultado bruto, com arredondamento para cima por meio de `awk`.
+A versão 1.1.1 aplica uma margem adicional de **0,5%** com teto inteiro: `(p * 1005 + 999) / 1000`. A v1.1.0 usava arredondamento ao mais próximo com `awk`, que não era um teto.
 
 A margem não substitui o dimensionamento correto. Valide a quantidade calculada, a memória necessária ao sistema operacional e os demais consumidores de RAM antes de aplicar a configuração.
 
@@ -275,7 +335,7 @@ vm.vfs_cache_pressure = 150
 vm.min_free_kbytes = 2048000
 ```
 
-Os valores são ilustrativos. `vm.nr_hugepages` e `vm.hugetlb_shm_group` dependem do ambiente. Os demais parâmetros também afetam o comportamento global de memória do Linux e devem ser avaliados para a carga do servidor.
+Os valores são ilustrativos. O clamp efetivo é 262144..2097152 KB (4 GB → 524288 KB; 128 GB → 2097152 KB). `vm.nr_hugepages` e `vm.hugetlb_shm_group` dependem do ambiente. Os demais parâmetros também afetam o comportamento global de memória do Linux e devem ser avaliados para a carga do servidor.
 
 ### Limites de usuário
 
@@ -338,37 +398,7 @@ Trecho ilustrativo da saída:
 
 ## Backups
 
-A versão 1.1.0 prevê diretórios de backup com timestamp em `/root`.
-
-### Arquivos de configuração
-
-```text
-/root/hugepages_backup_YYYYMMDD_HHMMSS/
-├── _etc_sysctl.conf
-├── _etc_sysctl.d_99-hugepages.conf
-├── _etc_security_limits.conf
-├── _etc_rc.d_rc.local
-├── _etc_systemd_system_rc-local.service
-└── _etc_default_grub
-```
-
-Os arquivos são copiados quando existem. A lista representa os caminhos previstos pelo projeto; a presença de cada arquivo depende do sistema e da implementação executada.
-
-### SPFILE e PFILE
-
-```text
-/root/spfile_backup_YYYYMMDD_HHMMSS/
-├── pfile_ORCL_YYYYMMDD_HHMMSS.ora
-└── spfile_ORCL_*.bak
-```
-
-A estratégia descrita é:
-
-1. Tentar gerar um PFILE a partir do SPFILE por meio do SQL*Plus, conectado como `SYSDBA`.
-2. Tentar executar `BACKUP SPFILE` via RMAN, quando disponível.
-3. Caso não seja possível acessar uma instância, informar que o backup não foi realizado e orientar a criação manual.
-
-O PFILE em texto pode ser utilizado como referência para recuperação e análise dos parâmetros. Armazene esses arquivos com controle de acesso adequado, pois podem conter informações sensíveis sobre a configuração do banco.
+Na v1.1.1, use os caminhos e o procedimento de recuperação da seção de auditoria acima. O manifesto mapeia cada original ao destino. Os backups não são criados em dry-run. PFILE/RMAN ficam em diretório privado pertencente ao owner em `/var/tmp`, e os arquivos de configuração em diretório privado de root. Não há remoção automática de backups. Proteja e retenha conforme a política administrativa.
 
 ---
 
@@ -473,15 +503,7 @@ Antes de executar em produção, considere os seguintes pontos:
 
 ### Pontos a validar antes de produção
 
-A revisão do README identificou itens que devem ser conferidos diretamente no `hugepages_setup.sh` antes de afirmar que a versão 1.1.0 possui todas as garantias descritas:
-
-1. **`--dry-run`:** a implementação fornecida cria o diretório de backup do SPFILE antes de verificar o modo de simulação. Portanto, a descrição “nenhuma alteração no sistema de arquivos” não é totalmente precisa até que esse comportamento seja ajustado.
-2. **Idempotência de `limits.conf`:** confira a expressão utilizada para remover entradas anteriores de `oracle` e `grid`. Na versão apresentada, o padrão parece procurar um caractere `*` antes desses nomes, o que pode não remover as entradas geradas pelo próprio script.
-3. **`shmmax` e `shmall`:** esses parâmetros aparecem no changelog e na descrição de funcionalidades, mas não foi possível identificar a validação correspondente no trecho de implementação fornecido.
-4. **THP em Exadata:** o texto descreve tratamento específico para Exadata System Software 25.1+, enquanto o trecho apresentado preserva a configuração atual sempre que detecta Exadata. Confirme se a detecção de versão é necessária e se está implementada.
-5. **Cálculo pelo `ipcs -m`:** confirme que todos os segmentos somados pertencem às instâncias que devem utilizar HugePages e que o cálculo atende ao cenário de consolidação do host.
-
-Esses pontos não invalidam a proposta do projeto, mas precisam ser reconciliados entre código, documentação e testes antes de divulgar o script como pronto para qualquer ambiente de produção.
+Consulte o relatório v1.1.1: idempotência e tratamento de erros foram exercitados em fixtures. Ainda faltam Linux/Exadata reais, Bash 4.2, SQL*Plus/RMAN reais, perfis Oracle, permissões/PAM/systemd, SELinux enforcing, cgroups, contenção/fragmentação e recuperação de desastres. As alegações de validação de shmmax/shmall do header antigo não correspondem a uma implementação; foram registradas como proposta separada, sem inventar validação nesta versão.
 
 ---
 
@@ -554,3 +576,16 @@ Distribuído sob a licença [MIT](LICENSE). Copyright © Acacio LR.
 ## Código-fonte
 
 O código-fonte deve permanecer no arquivo [`hugepages_setup.sh`](./hugepages_setup.sh), na raiz do repositório. Mantenha o README focado em instalação, operação, comportamento e validação; isso facilita revisar o script sem duplicar centenas de linhas de código na documentação.
+
+## Outputs da auditoria local
+
+```text
+ShellCheck 0.12.0: shellcheck -S warning hugepages_setup.sh -> exit 0; 0 issues
+bash -n hugepages_setup.sh -> exit 0
+shfmt 3.15.0: shfmt -d hugepages_setup.sh -> exit 0; 0 diffs
+run_fixture_tests.py -> 38/38 PASS_FIXTURE
+Foco adicional T3,T19,R5_R6 -> 3/3 PASS_FIXTURE
+Linux nativo / Exadata real / Oracle real -> NAO EXECUTADOS
+```
+
+Os outputs completos, traces e listas de diagnósticos não cobertos estão em `tests/results/`. O helper de testes requer Python; o script de produção não.
